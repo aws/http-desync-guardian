@@ -37,15 +37,17 @@ impl UltraLightRateLimiter {
             "limit_per_second must be greater than zero."
         );
 
-        let time_slot_size;
-        let limit;
-        if limit_per_second >= 1. {
-            limit = limit_per_second as u32;
-            time_slot_size = Duration::from_secs(1).as_millis() as u32;
+        let (limit, time_slot_size) = if limit_per_second >= 1. {
+            (
+                limit_per_second as u32,
+                Duration::from_secs(1).as_millis() as u32,
+            )
         } else {
-            limit = 1;
-            time_slot_size = (Duration::from_secs(1).as_millis() as f64 / limit_per_second) as u32;
-        }
+            (
+                1,
+                (Duration::from_secs(1).as_millis() as f64 / limit_per_second) as u32,
+            )
+        };
 
         Self {
             counter: AtomicU64::new(0),
