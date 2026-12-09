@@ -28,6 +28,9 @@ const HTTP_1_0: HttpToken = http_token("HTTP/1.0");
 const HTTP_1_: HttpToken = http_token("HTTP/1.");
 const HTTP_1_1: HttpToken = http_token("HTTP/1.1");
 const HTTP_2: HttpToken = http_token("HTTP/2");
+const HTTP_2_0: HttpToken = http_token("HTTP/2.0");
+const HTTP_3: HttpToken = http_token("HTTP/3");
+const HTTP_3_0: HttpToken = http_token("HTTP/3.0");
 
 /// How many headers are stored on stack. If more, it spills over to the heap.
 pub const HEADERS_STACK_STORAGE_SIZE: usize = 64;
@@ -151,11 +154,7 @@ impl<'a> HttpRequestData<'a> {
     /// If during parsing errors were encountered, they
     /// are populated in the `RequestAnalysisState`
     fn parse(buf: HttpToken<'a>) -> (Self, RequestAnalysisState<'a>) {
-        let mut parse_state = RequestAnalysisState {
-            tier: RequestSafetyTier::Compliant,
-            reason: ClassificationReason::Compliant,
-            error_message: None,
-        };
+        let mut parse_state = RequestAnalysisState::compliant();
 
         let mut buffer = RequestBuffer::new(buf);
 
@@ -377,6 +376,14 @@ impl<'a> HttpRequestData<'a> {
 }
 
 impl<'a> RequestAnalysisState<'a> {
+    fn compliant() -> Self {
+        Self {
+            tier: RequestSafetyTier::Compliant,
+            reason: ClassificationReason::Compliant,
+            error_message: None,
+        }
+    }
+
     /// Upgrades the result severity depending on a header's tier and importance
     /// If the header is essential, it overrides the same severity from a non-essential header.
     /// Otherwise, it changes the severity, if it's strictly higher.
@@ -419,11 +426,7 @@ impl<'a> HttpRequestData<'a> {
     /// requests (e.g. doesn't treat "\n\r" as a valid line separator), then to avoid
     /// double parsing this method can be used.
     pub fn analyze_parsed_request(&mut self) -> RequestAnalysisResult {
-        self.analyze_request_internal(RequestAnalysisState {
-            tier: RequestSafetyTier::Compliant,
-            reason: ClassificationReason::Compliant,
-            error_message: None,
-        })
+        self.analyze_request_internal(RequestAnalysisState::compliant())
     }
 
     /// Analyzes a request and returns a result (safety-tier + message + auxiliary info)
@@ -431,8 +434,17 @@ impl<'a> HttpRequestData<'a> {
         &mut self,
         mut analysis_state: RequestAnalysisState<'a>,
     ) -> RequestAnalysisResult {
-        // H2+ validation is not supported
-        if self.version >= HTTP_2 {
+        // H2+ validation is not supported.
+        // Use exact match rather than >= to avoid a lexicographic comparison
+        // that would treat any version sorting after "HTTP/2" (e.g. HTTP/9.9)
+        // as H2+. Only the four recognized H2/H3 version tokens should bypass
+        // desync checks. Unknown versions like HTTP/20 or HTTP/2.0.evil must
+        // fall through to the normal TE/CL analysis.
+        if self.version == HTTP_2
+            || self.version == HTTP_2_0
+            || self.version == HTTP_3
+            || self.version == HTTP_3_0
+        {
             return RequestAnalysisResult {
                 tier: RequestSafetyTier::Compliant,
                 reason: ClassificationReason::Compliant,
@@ -442,6 +454,15 @@ impl<'a> HttpRequestData<'a> {
         // empty version means HTTP/0.9
         if rfc_whitespace_trim(self.version).is_empty() {
             self.version = HTTP_0_9
+        }
+
+        // Unknown protocols must not be analyzed using HTTP/1 framing rules.
+        let mut version_analysis_state = RequestAnalysisState::compliant();
+        self.check_version(&mut version_analysis_state);
+        if version_analysis_state.tier == RequestSafetyTier::Severe {
+            let result = self.create_analysis_result(version_analysis_state);
+            self.emit_logs_and_metrics(&result);
+            return result;
         }
 
         // vector to capture headers that are similar to Transfer-Encoding or Content-Length.
@@ -734,7 +755,8 @@ impl<'a> HttpRequestData<'a> {
         te_indexes: &[usize],
         cl_indexes: &[usize],
     ) -> bool {
-        if self.version <= HTTP_1_0 && !te_indexes.is_empty() {
+        let trimmed_version = rfc_whitespace_trim(self.version);
+        if (trimmed_version == HTTP_0_9 || trimmed_version == HTTP_1_0) && !te_indexes.is_empty() {
             {
                 upgrade_verdict!(
                     result_tier,
@@ -750,7 +772,7 @@ impl<'a> HttpRequestData<'a> {
             self.mark_all_as(te_indexes, HeaderSafetyTier::NonCompliant);
             self.mark_all_as(cl_indexes, HeaderSafetyTier::Bad);
             true
-        } else if self.version < HTTP_1_0 && !cl_indexes.is_empty() {
+        } else if trimmed_version == HTTP_0_9 && !cl_indexes.is_empty() {
             {
                 upgrade_verdict!(
                     result_tier,
@@ -1674,6 +1696,275 @@ mod tests {
         assert_eq!(verdict.tier, RequestSafetyTier::Compliant);
         assert_eq!(verdict.reason, ClassificationReason::Compliant);
         assert!(verdict.message.is_none());
+    }
+
+    #[test]
+    fn test_unsupported_versions_skip_http_1_analysis() {
+        for version in [
+            http_token("HTTP/4"),
+            http_token("HTTP/4.0"),
+            http_token("HTTP/4.x"),
+        ] {
+            let mut request = HttpRequestData {
+                uri: http_token("/foo/bar"),
+                version,
+                method: http_token("POST"),
+                headers: smallvec![HttpHeader {
+                    name: http_token("transfer-encoding"),
+                    value: http_token("xchunked"),
+                    is_essential: false,
+                    tier: HeaderSafetyTier::Compliant,
+                }],
+            };
+            let verdict = request.analyze_parsed_request();
+            assert_eq!(verdict.tier, RequestSafetyTier::Severe);
+            assert_eq!(verdict.reason, ClassificationReason::BadVersion);
+            assert_eq!(request.headers[0].get_tier(), HeaderSafetyTier::Compliant);
+        }
+    }
+
+    #[test]
+    fn test_raw_unsupported_version_skips_http_1_analysis() {
+        let request = b"POST /foo HTTP/4.0\r\nTransfer-Encoding: xchunked\r\n\r\n";
+        let verdict = HttpRequestData::analyze_raw_request(request);
+        assert_eq!(verdict.tier, RequestSafetyTier::Severe);
+        assert_eq!(verdict.reason, ClassificationReason::BadVersion);
+    }
+
+    #[test]
+    fn test_http_9_9_with_te_cl_is_severe() {
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: http_token("HTTP/9.9"),
+            method: GET,
+            headers: smallvec![
+                HttpHeader::new(http_token("transfer-encoding"), http_token("chunked")),
+                HttpHeader::new(http_token("content-length"), http_token("42")),
+            ],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Severe,
+            "HTTP/9.9 must be classified Severe (BadVersion)"
+        );
+        assert_eq!(verdict.reason, ClassificationReason::BadVersion);
+    }
+
+    #[test]
+    fn test_http_20_with_te_cl_is_severe() {
+        // HTTP/20 is not a recognized HTTP version. With exact match it no
+        // longer takes the H2+ bypass. check_version() classifies it Severe.
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: http_token("HTTP/20"),
+            method: GET,
+            headers: smallvec![
+                HttpHeader::new(http_token("transfer-encoding"), http_token("chunked")),
+                HttpHeader::new(http_token("content-length"), http_token("42")),
+            ],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Severe,
+            "HTTP/20 must be classified Severe (BadVersion)"
+        );
+        assert_eq!(verdict.reason, ClassificationReason::BadVersion);
+    }
+
+    #[test]
+    fn test_http_9_9_with_duplicate_cl_is_severe() {
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: http_token("HTTP/9.9"),
+            method: GET,
+            headers: smallvec![
+                HttpHeader::new(http_token("content-length"), http_token("10")),
+                HttpHeader::new(http_token("content-length"), http_token("42")),
+            ],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Severe,
+            "HTTP/9.9 with duplicate CL must be classified Severe"
+        );
+    }
+
+    #[test]
+    fn test_http_2_still_returns_compliant() {
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: http_token("HTTP/2"),
+            method: GET,
+            headers: smallvec![
+                HttpHeader::new(http_token("transfer-encoding"), http_token("chunked")),
+                HttpHeader::new(http_token("content-length"), http_token("42")),
+            ],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Compliant,
+            "HTTP/2 should still be classified Compliant"
+        );
+    }
+
+    #[test]
+    fn test_http_2_0_still_returns_compliant() {
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: http_token("HTTP/2.0"),
+            method: GET,
+            headers: smallvec![
+                HttpHeader::new(http_token("transfer-encoding"), http_token("chunked")),
+                HttpHeader::new(http_token("content-length"), http_token("42")),
+            ],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Compliant,
+            "HTTP/2.0 should still be classified Compliant"
+        );
+    }
+
+    #[test]
+    fn test_http_3_bypass_still_works() {
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: http_token("HTTP/3"),
+            method: GET,
+            headers: smallvec![
+                HttpHeader::new(http_token("transfer-encoding"), http_token("chunked")),
+                HttpHeader::new(http_token("content-length"), http_token("42")),
+            ],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Compliant,
+            "HTTP/3 should still be classified Compliant"
+        );
+    }
+
+    #[test]
+    fn test_http_3_0_bypass_still_works() {
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: http_token("HTTP/3.0"),
+            method: GET,
+            headers: smallvec![
+                HttpHeader::new(http_token("transfer-encoding"), http_token("chunked")),
+                HttpHeader::new(http_token("content-length"), http_token("42")),
+            ],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Compliant,
+            "HTTP/3.0 should still be classified Compliant"
+        );
+    }
+
+    #[test]
+    fn test_http_1_1_with_te_cl_still_detected() {
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: HTTP_1_1,
+            method: GET,
+            headers: smallvec![
+                HttpHeader::new(http_token("transfer-encoding"), http_token("chunked")),
+                HttpHeader::new(http_token("content-length"), http_token("42")),
+            ],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Ambiguous,
+            "HTTP/1.1 with TE+CL must be classified Ambiguous"
+        );
+    }
+
+    #[test]
+    fn test_raw_request_http_9_9_bypass_blocked() {
+        let request =
+            b"POST /foo HTTP/9.9\r\nTransfer-Encoding: chunked\r\nContent-Length: 42\r\n\r\n";
+        let verdict = HttpRequestData::analyze_raw_request(request);
+        assert_eq!(
+            verdict.tier,
+            RequestSafetyTier::Severe,
+            "Raw HTTP/9.9 must be classified Severe (BadVersion)"
+        );
+        assert_eq!(verdict.reason, ClassificationReason::BadVersion);
+    }
+
+    #[test]
+    fn test_padded_http_2_with_te_cl_is_severe() {
+        for version in [
+            http_token(" HTTP/2"),
+            http_token("\tHTTP/2"),
+            http_token("HTTP/2 "),
+            http_token("HTTP/2\t"),
+        ] {
+            let mut request = HttpRequestData {
+                uri: http_token("/foo/bar"),
+                version,
+                method: GET,
+                headers: smallvec![
+                    HttpHeader::new(http_token("transfer-encoding"), http_token("chunked")),
+                    HttpHeader::new(http_token("content-length"), http_token("42")),
+                ],
+            };
+            let verdict = request.analyze_parsed_request();
+            assert_eq!(
+                verdict.tier,
+                RequestSafetyTier::Severe,
+                "{} must not bypass request analysis",
+                to_quoted_ascii(version)
+            );
+            assert_eq!(verdict.reason, ClassificationReason::BadVersion);
+        }
+    }
+
+    #[test]
+    fn test_raw_padded_http_2_with_te_cl_is_severe() {
+        let request =
+            b"POST /foo HTTP/2 \r\nTransfer-Encoding: chunked\r\nContent-Length: 42\r\n\r\n";
+        let verdict = HttpRequestData::analyze_raw_request(request);
+        assert_eq!(verdict.tier, RequestSafetyTier::Severe);
+        assert_eq!(verdict.reason, ClassificationReason::BadVersion);
+    }
+
+    #[test]
+    fn test_padded_http_1_0_with_te_is_ambiguous() {
+        let mut request = HttpRequestData {
+            uri: http_token("/foo/bar"),
+            version: http_token("HTTP/1.0 "),
+            method: http_token("POST"),
+            headers: smallvec![HttpHeader::new(
+                http_token("transfer-encoding"),
+                http_token("chunked")
+            )],
+        };
+        let verdict = request.analyze_parsed_request();
+        assert_eq!(verdict.tier, RequestSafetyTier::Ambiguous);
+        assert_eq!(
+            verdict.reason,
+            ClassificationReason::UndefinedTransferEncodingSemantics
+        );
+    }
+
+    #[test]
+    fn test_raw_padded_http_1_0_with_te_is_ambiguous() {
+        let request = b"POST /foo HTTP/1.0 \r\nTransfer-Encoding: chunked\r\n\r\n";
+        let verdict = HttpRequestData::analyze_raw_request(request);
+        assert_eq!(verdict.tier, RequestSafetyTier::Ambiguous);
+        assert_eq!(
+            verdict.reason,
+            ClassificationReason::UndefinedTransferEncodingSemantics
+        );
     }
 
     const GET_REQUEST: HttpToken = http_token("GET /foo/bar HTTP/1.1\r\nHost: localhost\r\n\r\n");
