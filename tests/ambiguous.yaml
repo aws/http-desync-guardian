@@ -256,6 +256,36 @@
     required_message_items:
       - "Transfer-Encoding"
 
+# https://tools.ietf.org/html/rfc7231#section-4.3.5
+# A payload within a DELETE request message has no defined semantics.
+- name: Delete with a body and Content-Length
+  uri: /foo/bar
+  method: DELETE
+  version: HTTP/1.1
+  headers:
+    - name: Content-Length
+      value: 1000
+      tier: NonCompliant
+  expected:
+    tier: Ambiguous
+    reason: UndefinedContentLengthSemantics
+    required_message_items:
+      - "Content-Length"
+
+- name: Delete with a body and Transfer-Encoding
+  uri: /foo/bar
+  method: DELETE
+  version: HTTP/1.1
+  headers:
+    - name: Transfer-Encoding
+      value: chunked
+      tier: NonCompliant
+  expected:
+    tier: Ambiguous
+    reason: UndefinedTransferEncodingSemantics
+    required_message_items:
+      - "Transfer-Encoding"
+
 - name: 'Transfer-Encoding[white-space] and Content-Length'
   uri: /foo/bar
   method: POST
