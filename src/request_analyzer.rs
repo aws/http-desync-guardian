@@ -23,6 +23,7 @@ use std::fmt::{Display, Error, Formatter};
 
 const GET: HttpToken = http_token("GET");
 const HEAD: HttpToken = http_token("HEAD");
+const DELETE: HttpToken = http_token("DELETE");
 const HTTP_0_9: HttpToken = http_token("HTTP/0.9");
 const HTTP_1_0: HttpToken = http_token("HTTP/1.0");
 const HTTP_1_: HttpToken = http_token("HTTP/1.");
@@ -802,11 +803,11 @@ impl<'a> HttpRequestData<'a> {
 
     fn method_without_body(&self) -> bool {
         // https://tools.ietf.org/html/rfc7231#section-4.3
-        // A payload within a GET/HEAD request message has no defined semantics.
-        self.method == GET || self.method == HEAD
+        // A payload within a GET/HEAD/DELETE request message has no defined semantics.
+        self.method == GET || self.method == HEAD || self.method == DELETE
     }
 
-    /// Checks if a GET/HEAD request doesn't contain TE (otherwise it's Ambiguous)
+    /// Checks if a GET/HEAD/DELETE request doesn't contain TE (otherwise it's Ambiguous)
     fn check_te_for_get_head(
         &mut self,
         result_tier: &mut RequestAnalysisState<'a>,
@@ -828,7 +829,7 @@ impl<'a> HttpRequestData<'a> {
         }
     }
 
-    /// Checks if a GET/HEAD request doesn't contain CL (otherwise it's Ambiguous or Acceptable)
+    /// Checks if a GET/HEAD/DELETE request doesn't contain CL (otherwise it's Ambiguous or Acceptable)
     fn check_cl_for_get_head(
         &mut self,
         result_tier: &mut RequestAnalysisState<'a>,

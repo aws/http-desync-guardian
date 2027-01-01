@@ -139,3 +139,17 @@
   expected:
     tier: Acceptable
     reason: NonCompliantVersion
+
+- name: 'Delete with Content-Length:0'
+  uri: /foo/bar
+  method: DELETE
+  version: HTTP/1.1
+  headers:
+    - name: Content-Length
+      value: 0
+      tier: NonCompliant
+  expected:
+    tier: Acceptable
+    reason: GetHeadZeroContentLength
+    required_message_items:
+      - "Content-Length"
